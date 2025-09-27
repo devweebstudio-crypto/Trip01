@@ -1,0 +1,403 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>Trip • Live Map</title>
+  <style>
+    :root{
+      --bg:#0f172a;--card:#111827;--muted:#94a3b8;--accent:#22c55e;--danger:#ef4444;--text:#e5e7eb;
+      --stroke:#263042;
+    }
+    *{box-sizing:border-box}
+    body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,Inter,Arial;background:var(--bg);color:var(--text)}
+    header{display:flex;align-items:center;gap:12px;justify-content:space-between;padding:12px 14px;background:#111827;border-bottom:1px solid rgba(255,255,255,.06)}
+    header .left{display:flex;align-items:center;gap:10px}
+    header h1{margin:0;font-size:16px}
+    .badge{font-size:11px;padding:4px 8px;border-radius:999px;background:#1f2937;border:1px solid #2c3444;color:#cbd5e1}
+    .controls{display:flex;align-items:center;gap:8px}
+    .btn{appearance:none;border:1px solid #374151;background:#1f2937;color:#e5e7eb;border-radius:8px;padding:8px 12px;cursor:pointer}
+    .btn.primary{background:var(--accent);color:#052e16;border:none}
+    .btn.danger{background:var(--danger);border:none}
+    .btn[disabled]{opacity:.6;cursor:not-allowed}
+    #map{height:calc(100dvh - 56px);width:100%}
+    .panel{position:fixed;left:12px;bottom:12px;max-width:360px;background:rgba(17,24,39,.92);border:1px solid rgba(255,255,255,.08);border-radius:12px;padding:10px 10px;backdrop-filter:blur(8px)}
+    .panel h3{margin:0 0 8px;font-size:14px;color:#cbd5e1}
+    .rider{display:flex;align-items:center;justify-content:space-between;padding:8px;border:1px solid #2c3444;border-radius:10px;margin-top:6px}
+    .rider .name{font-weight:600}
+    .muted{color:var(--muted);font-size:12px}
+    .toggle{display:flex;align-items:center;gap:8px}
+    .switch{position:relative;width:48px;height:28px;background:#374151;border-radius:999px;cursor:pointer;display:inline-block;vertical-align:middle}
+    .switch input{display:none}
+    .knob{position:absolute;top:3px;left:3px;width:22px;height:22px;border-radius:50%;background:#cbd5e1;transition:transform .2s ease}
+    .switch input:checked + .knob{transform:translateX(20px);background:#052e16}
+    .status{font-size:12px;margin-left:6px}
+    .warn{color:#fde68a}
+    .error{color:#fecaca}
+  </style>
+
+  <!-- Leaflet -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+</head>
+<body>
+  <header>
+    <div class="left">
+      <h1 id="tripTitle">Trip</h1>
+      <span id="roleBadge" class="badge" style="display:none">Admin</span>
+      <span id="tripState" class="badge">Active</span>
+    </div>
+    <div class="controls">
+      <label class="toggle">
+        <span class="muted">Share my location</span>
+        <span class="switch">
+          <input id="shareToggle" type="checkbox">
+          <span class="knob"></span>
+        </span>
+      </label>
+      <button id="endBtn" class="btn danger" style="display:none">End Trip</button>
+      <button id="backBtn" class="btn">Back</button>
+    </div>
+  </header>
+
+  <div id="map"></div>
+
+  <div class="panel" id="infoPanel">
+    <h3>Riders</h3>
+    <div id="riders"></div>
+    <div id="note" class="muted" style="margin-top:8px;"></div>
+  </div>
+
+  <!-- Vendor scripts -->
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+
+  <!-- Firebase (Compat) -->
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
+
+  <script>
+    // =========================
+    // CONFIG
+    // =========================
+    const firebaseConfig = {
+      apiKey: "AIzaSyB529yOEmk9sDDcUiD5tkyCRsmJpvOn66s",
+      authDomain: "tripapp-27b4f.firebaseapp.com",
+      projectId: "tripapp-27b4f",
+      storageBucket: "tripapp-27b4f.firebasestorage.app",
+      messagingSenderId: "796205117191",
+      appId: "1:796205117191:web:30507cc680c3b630b51fa2",
+      measurementId: "G-E7R0VTP3TQ"
+    };
+
+    // =========================
+    // INIT
+    // =========================
+    firebase.initializeApp(firebaseConfig);
+    const auth = firebase.auth();
+    const db = firebase.firestore();
+
+    const q = new URLSearchParams(location.search);
+    const tripId = q.get("tripId");
+    if(!tripId){
+      alert("No tripId in URL"); location.href="trips.html";
+    }
+
+    const shareToggle = document.getElementById("shareToggle");
+    const endBtn = document.getElementById("endBtn");
+    const backBtn = document.getElementById("backBtn");
+    const tripTitle = document.getElementById("tripTitle");
+    const roleBadge = document.getElementById("roleBadge");
+    const tripState = document.getElementById("tripState");
+    const ridersEl = document.getElementById("riders");
+    const noteEl = document.getElementById("note");
+
+    // Map
+    const map = L.map('map', { zoomControl: true });
+    // Free OSM tiles (please be gentle). For heavier use, consider MapTiler free tier with API key.
+    const tiles = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{
+      maxZoom: 19, attribution: '&copy; OpenStreetMap'
+    }).addTo(map);
+
+    // State
+    let me = { uid: null, lat: null, lng: null, marker: null };
+    let isAdmin = false;
+    let isActive = true;
+    let watchId = null;
+    const memberIndex = new Map(); // uid -> {displayName, role}
+    const liveMarkers = new Map(); // uid -> {marker, lastTs, lat, lng}
+
+    // Helpers
+    function haversineMeters(a, b){
+      const R=6371000;
+      const toRad = x=>x*Math.PI/180;
+      const dLat = toRad(b.lat - a.lat);
+      const dLng = toRad(b.lng - a.lng);
+      const lat1 = toRad(a.lat);
+      const lat2 = toRad(b.lat);
+      const s = Math.sin(dLat/2)**2 + Math.cos(lat1)*Math.cos(lat2)*Math.sin(dLng/2)**2;
+      return 2*R*Math.asin(Math.sqrt(s));
+    }
+    function timeAgo(ts){
+      if(!ts) return "—";
+      const s = Math.max(1, Math.floor((Date.now() - ts)/1000));
+      if (s<60) return `${s}s ago`;
+      const m = Math.floor(s/60);
+      if (m<60) return `${m}m ago`;
+      const h = Math.floor(m/60);
+      if (h<24) return `${h}h ago`;
+      const d = Math.floor(h/24);
+      return `${d}d ago`;
+    }
+
+    function renderRiders(){
+      ridersEl.innerHTML = "";
+      const myPos = (me.lat!=null && me.lng!=null) ? {lat:me.lat,lng:me.lng} : null;
+
+      // Build a list from markers we know + members we know
+      const uids = new Set([...memberIndex.keys(), ...liveMarkers.keys()]);
+      [...uids].forEach(uid=>{
+        const member = memberIndex.get(uid)||{};
+        const live = liveMarkers.get(uid)||{};
+        const name = member.displayName || (uid===me.uid ? "Me" : uid.slice(0,6));
+        const lastTs = live.lastTs || null;
+        const pos = (live.lat!=null && live.lng!=null) ? {lat:live.lat,lng:live.lng} : null;
+
+        let distanceTxt = "—";
+        if (myPos && pos) {
+          const meters = haversineMeters(myPos, pos);
+          distanceTxt = meters < 1000 ? `${meters.toFixed(0)} m` : `${(meters/1000).toFixed(2)} km`;
+        } else if (!myPos && pos) {
+          distanceTxt = "(enable sharing for distance)";
+        }
+
+        const div = document.createElement("div");
+        div.className = "rider";
+        div.innerHTML = `
+          <div>
+            <div class="name">${name}${member.role==="admin" ? " · <span class='muted'>admin</span>" : ""}</div>
+            <div class="muted">Last seen: ${timeAgo(lastTs)}</div>
+          </div>
+          <div class="muted">${distanceTxt}</div>
+        `;
+        ridersEl.appendChild(div);
+      });
+
+      noteEl.textContent = isActive ? "" : "Trip ended. Live updates are disabled.";
+    }
+
+    function setTripStateBadge(){
+      tripState.textContent = isActive ? "Active" : "Ended";
+      tripState.style.background = isActive ? "#1f2937" : "#3f1d1d";
+      tripState.style.borderColor = isActive ? "#2c3444" : "#5b2b2b";
+    }
+
+    function setShareEnabledUI(on){
+      shareToggle.checked = !!on;
+    }
+
+    function fitMapIfNeeded(){
+      const coords=[];
+      liveMarkers.forEach(v=>{
+        if(v.lat!=null && v.lng!=null) coords.push([v.lat, v.lng]);
+      });
+      if (coords.length>0){
+        const bounds=L.latLngBounds(coords);
+        map.fitBounds(bounds, {padding:[40,40]});
+      } else {
+        // Default view (India-centered rough view)
+        map.setView([22.9734, 78.6569], 5);
+      }
+    }
+
+    // =========================
+    // AUTH → LOAD TRIP
+    // =========================
+    auth.onAuthStateChanged(async (u)=>{
+      if(!u){ await auth.signInAnonymously(); return; }
+      me.uid = u.uid;
+      subscribeTrip();
+    });
+
+    function subscribeTrip(){
+      // Trip doc
+      db.collection("trips").doc(tripId).onSnapshot(doc=>{
+        if(!doc.exists){ alert("Trip not found"); location.href="trips.html"; return; }
+        const d=doc.data();
+        tripTitle.textContent = d.name || "Trip";
+        isActive = !!d.isActive;
+        setTripStateBadge();
+        if(!isActive) stopSharing();
+      });
+
+      // Membership check + role
+      db.collection("trips").doc(tripId).collection("members").doc(me.uid).onSnapshot(doc=>{
+        if(!doc.exists){
+          alert("You are not a member of this trip. Join from trips page.");
+          location.href="trips.html";
+          return;
+        }
+        const m = doc.data();
+        isAdmin = m.role === "admin";
+        roleBadge.style.display = isAdmin ? "inline-block" : "none";
+        endBtn.style.display = isAdmin ? "inline-block" : "none";
+        setShareEnabledUI(m.shareEnabled);
+      });
+
+      // All members
+      db.collection("trips").doc(tripId).collection("members")
+        .onSnapshot(snap=>{
+          memberIndex.clear();
+          snap.forEach(d=>memberIndex.set(d.id, d.data()));
+          renderRiders();
+        });
+
+      // Live updates
+      db.collection("trips").doc(tripId).collection("live")
+        .onSnapshot(snap=>{
+          snap.docChanges().forEach(ch=>{
+            const uid = ch.doc.id;
+            if(ch.type==="removed"){
+              // remove marker
+              const prev = liveMarkers.get(uid);
+              if(prev && prev.marker){ map.removeLayer(prev.marker); }
+              liveMarkers.delete(uid);
+              return;
+            }
+            const data = ch.doc.data() || {};
+            const lat = data.lat, lng = data.lng, ts = (data.ts && data.ts.toMillis)? data.ts.toMillis() : Date.now();
+            let entry = liveMarkers.get(uid);
+            const name = (memberIndex.get(uid)||{}).displayName || (uid===me.uid ? "Me" : uid.slice(0,6));
+
+            if(!entry){
+              const marker = L.marker([lat||0,lng||0]).addTo(map).bindPopup(name);
+              entry = { marker, lastTs: null, lat:null, lng:null };
+              liveMarkers.set(uid, entry);
+            }
+            if(lat!=null && lng!=null){
+              entry.marker.setLatLng([lat,lng]).setPopupContent(name);
+              entry.lat = lat; entry.lng = lng; entry.lastTs = ts;
+            }
+          });
+          renderRiders();
+          fitMapIfNeeded();
+        });
+    }
+
+    // =========================
+    // SHARING (geolocation)
+    // =========================
+    let lastSentAt = 0;
+    let lastLat = null, lastLng = null;
+
+    function startSharing(){
+      if(!isActive){ toast("Trip ended. Cannot share.", true); setShareEnabledUI(false); return; }
+      if(watchId!=null) return;
+      if(!navigator.geolocation){ toast("Geolocation not supported", true); setShareEnabledUI(false); return; }
+
+      watchId = navigator.geolocation.watchPosition(onPosition, onGeoError, {
+        enableHighAccuracy: false, // better battery
+        maximumAge: 10000,
+        timeout: 15000
+      });
+      toast("Sharing started");
+      persistMemberShare(true);
+    }
+
+    function stopSharing(){
+      if(watchId!=null) { navigator.geolocation.clearWatch(watchId); watchId=null; }
+      toast("Sharing stopped");
+      persistMemberShare(false);
+    }
+
+    async function persistMemberShare(on){
+      try{
+        await db.collection("trips").doc(tripId).collection("members").doc(me.uid).update({
+          shareEnabled: !!on
+        });
+      }catch(e){ console.warn("shareEnabled update failed:", e); }
+    }
+
+    function onGeoError(err){
+      console.warn("Geolocation error:", err);
+      toast("Location error: "+(err && err.message || err), true);
+      setShareEnabledUI(false);
+      stopSharing();
+    }
+
+    async function onPosition(pos){
+      if(!isActive) return;
+      const coords = pos.coords;
+      const lat = coords.latitude;
+      const lng = coords.longitude;
+      const acc = coords.accuracy || null;
+      const speed = coords.speed != null && !isNaN(coords.speed) ? coords.speed : null;
+      const heading = coords.heading != null && !isNaN(coords.heading) ? coords.heading : null;
+
+      me.lat = lat; me.lng = lng;
+
+      // Throttle: send if moved > 40m or 10s elapsed (45s when presumably idle)
+      const now = Date.now();
+      let moved = Infinity;
+      if(lastLat!=null && lastLng!=null){
+        moved = haversineMeters({lat:lastLat,lng:lastLng},{lat,lng});
+      }
+      const interval = (moved<10) ? 45000 : 10000; // 45s if idle-ish, else 10s
+      if (now - lastSentAt < interval && moved < 40) {
+        renderRiders(); // still update distances locally
+        return;
+      }
+      lastSentAt = now;
+      lastLat = lat; lastLng = lng;
+
+      try{
+        await db.collection("trips").doc(tripId).collection("live").doc(me.uid).set({
+          lat, lng,
+          ts: firebase.firestore.FieldValue.serverTimestamp(),
+          speed: speed,
+          heading: heading,
+          accuracy: acc
+        }, { merge: true });
+      }catch(e){
+        console.error(e);
+        toast("Failed to send location (are you a member / trip active?)", true);
+      }
+    }
+
+    // =========================
+    // ADMIN: END TRIP
+    // =========================
+    endBtn.addEventListener("click", async ()=>{
+      if(!isAdmin) return;
+      if(!confirm("End this trip? This stops live updates.")) return;
+      try{
+        await db.collection("trips").doc(tripId).update({
+          isActive:false,
+          endedAt: firebase.firestore.FieldValue.serverTimestamp()
+        });
+        stopSharing();
+      }catch(e){
+        console.error(e);
+        toast("Failed to end trip: "+e.message, true);
+      }
+    });
+
+    // UI controls
+    shareToggle.addEventListener("change", (e)=>{
+      if(e.target.checked) startSharing(); else stopSharing();
+    });
+    backBtn.addEventListener("click", ()=> location.href="trips.html");
+
+    // Simple toast via panel note
+    let toastTimer=null;
+    function toast(text, isError=false){
+      noteEl.textContent = text || "";
+      noteEl.className = "muted " + (isError ? "error" : "");
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(()=>{ noteEl.textContent = ""; noteEl.className="muted"; }, 4000);
+    }
+
+    // Initial map view
+    map.setView([22.9734, 78.6569], 5);
+  </script>
+</body>
+</html>

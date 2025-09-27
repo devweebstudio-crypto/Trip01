@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>Trip • My Trips</title>
+  <style>
+    body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,Inter,Arial;
+      background:#0f172a;color:#e5e7eb}
+    header{padding:14px 20px;background:#111827;font-weight:600}
+    main{padding:20px;max-width:600px;margin:auto}
+    h2{margin-top:28px;margin-bottom:8px;font-size:18px}
+    input,button{padding:10px 12px;border-radius:8px;border:1px solid #374151;
+      font-size:14px}
+    input{width:100%;margin-bottom:10px;background:#0b1220;color:#e5e7eb}
+    input:focus{outline:2px solid #3b82f6}
+    button{cursor:pointer}
+    .btn{background:#1f2937;color:#e5e7eb;border:1px solid #374151}
+    .btn.primary{background:#22c55e;color:#052e16;border:none}
+    .btn.danger{background:#ef4444;color:white;border:none}
+    .list{margin-top:14px}
+    .trip{padding:12px;border:1px solid #2d3748;border-radius:10px;margin-bottom:10px;
+      display:flex;justify-content:space-between;align-items:center}
+    .msg{margin-top:12px;font-size:14px}
+    .msg.ok{color:#86efac}.msg.err{color:#fecaca}
+  </style>
+</head>
+<body>
+  <header>My Trips</header>
+  <main>
+    <h2>Create Trip</h2>
+    <input id="tripName" placeholder="Trip name"/>
+    <button id="createBtn" class="btn primary">Create Trip</button>
+
+    <h2>Join Trip</h2>
+    <input id="joinCode" placeholder="Enter join code"/>
+    <button id="joinBtn" class="btn">Join</button>
+
+    <div id="msg" class="msg"></div>
+
+    <h2>My Trips</h2>
+    <div id="tripsList" class="list"></div>
+  </main>
+
+  <!-- Firebase -->
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
+
+  <script>
+    // =========================
+    // CONFIG
+    // =========================
+    const firebaseConfig = {
+      apiKey: "AIzaSyB529yOEmk9sDDcUiD5tkyCRsmJpvOn66s",
+      authDomain: "tripapp-27b4f.firebaseapp.com",
+      projectId: "tripapp-27b4f",
+      storageBucket: "tripapp-27b4f.firebasestorage.app",
+      messagingSenderId: "796205117191",
+      appId: "1:796205117191:web:30507cc680c3b630b51fa2",
+      measurementId: "G-E7R0VTP3TQ"
+    };
+
+    firebase.initializeApp(firebaseConfig);
+    const auth = firebase.auth();
+    const db = firebase.firestore();
+
+    // Ensure anon auth
+    auth.onAuthStateChanged(u => {
+      if (!u) auth.signInAnonymously();
+      else { console.log("Signed in as", u.uid); loadMyTrips(u.uid); }
+    });
+
+    // Elements
+    const tripNameEl = document.getElementById("tripName");
+    const createBtn = document.getElementById("createBtn");
+    const joinCodeEl = document.getElementById("joinCode");
+    const joinBtn = document.getElementById("joinBtn");
+    const msgEl = document.getElementById("msg");
+    const tripsList = document.getElementById("tripsList");
+
+    function showMsg(txt, isErr=false){
+      msgEl.textContent=txt; msgEl.className="msg "+(isErr?"err":"ok");
+    }
+
+    // Helper: SHA-256 → hex
+    async function sha256Hex(text) {
+      const enc = new TextEncoder().encode(text);
+      const buf = await crypto.subtle.digest("SHA-256", enc);
+      return Array.from(new Uint8Array(buf)).map(b=>b.toString(16).padStart(2,"0")).join("");
+    }
+
+    // Generate random join code (6 alphanum)
+    function genJoinCode(len=6){
+      const chars="ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+      let s=""; for(let i=0;i<len;i++) s+=chars[Math.floor(Math.random()*chars.length)];
+      return s;
+    }
+
+    // -------------------------
+    // CREATE TRIP
+    // -------------------------
+    createBtn.addEventListener("click", async ()=>{
+      const name = tripNameEl.value.trim();
+      if(!name){ showMsg("Enter trip name",true); return; }
+      const user = auth.currentUser;
+      if(!user){ showMsg("Not signed in",true); return; }
+
+      const joinCode = genJoinCode();
+      const joinCodeHash = await sha256Hex(joinCode);
+      const tripId = db.collection("trips").doc().id;
+
+      try{
+        // Create trip doc
+        await db.collection("trips").doc(tripId).set({
+          name,
+          createdBy: user.uid,
+          isActive: true,
+          joinCodeHash,
+          allowNewJoins: true,
+          memberUids: [user.uid],
+          createdAt: firebase.firestore.FieldValue.serverTimestamp()
+        });
+
+        // Create member doc with codeHash then remove it
+        const memRef = db.collection("trips").doc(tripId).collection("members").doc(user.uid);
+        await memRef.set({
+          role:"admin",
+          displayName: localStorage.getItem("tripapp_email")||"Anon",
+          shareEnabled:false,
+          joinedAt: firebase.firestore.FieldValue.serverTimestamp(),
+          createdBy:user.uid,
+          codeHash: joinCodeHash
+        });
+        await memRef.update({codeHash: firebase.firestore.FieldValue.delete()});
+
+        showMsg(`Trip created. Join code: ${joinCode}`);
+        tripNameEl.value="";
+        loadMyTrips(user.uid);
+      }catch(e){
+        console.error(e);
+        showMsg("Error creating trip: "+e.message,true);
+      }
+    });
+
+    // -------------------------
+    // JOIN TRIP
+    // -------------------------
+    joinBtn.addEventListener("click", async ()=>{
+      const code = joinCodeEl.value.trim().toUpperCase();
+      if(!code){ showMsg("Enter join code",true); return; }
+      const user = auth.currentUser;
+      if(!user){ showMsg("Not signed in",true); return; }
+
+      try{
+        const codeHash = await sha256Hex(code);
+        // Find trip with this hash
+        const snap = await db.collection("trips").where("joinCodeHash","==",codeHash).get();
+        if(snap.empty){ showMsg("No trip found with that code",true); return; }
+        const tripDoc = snap.docs[0]; const tripId = tripDoc.id;
+
+        const memRef = db.collection("trips").doc(tripId).collection("members").doc(user.uid);
+        await memRef.set({
+          role:"member",
+          displayName: localStorage.getItem("tripapp_email")||"Anon",
+          shareEnabled:false,
+          joinedAt: firebase.firestore.FieldValue.serverTimestamp(),
+          createdBy:user.uid,
+          codeHash: codeHash
+        });
+        await memRef.update({codeHash: firebase.firestore.FieldValue.delete()});
+
+        showMsg("Joined trip!");
+        joinCodeEl.value="";
+        loadMyTrips(user.uid);
+      }catch(e){
+        console.error(e);
+        showMsg("Error joining trip: "+e.message,true);
+      }
+    });
+
+    // -------------------------
+    // LIST TRIPS
+    // -------------------------
+    function loadMyTrips(uid){
+      db.collection("trips").where("memberUids","array-contains",uid)
+        .onSnapshot(snap=>{
+          tripsList.innerHTML="";
+          snap.forEach(doc=>{
+            const d=doc.data();
+            const div=document.createElement("div");
+            div.className="trip";
+            div.innerHTML=`<div><b>${d.name}</b><br><small>${doc.id}</small></div>
+                           <button class="btn primary" onclick="location.href='map.html?tripId=${doc.id}'">Open Map</button>`;
+            tripsList.appendChild(div);
+          });
+        });
+    }
+  </script>
+</body>
+</html>
